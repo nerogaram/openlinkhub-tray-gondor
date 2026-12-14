@@ -1,6 +1,7 @@
 package systray
 
 import (
+	"encoding/json"
 	"fmt"
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -27,6 +28,12 @@ var (
 	dbusStatusNotifierItem    = "org.kde.StatusNotifierItem"
 	dbusProperties            = "org.freedesktop.DBus.Properties"
 	dbusStatusNotifierWatcher = "org.kde.StatusNotifierWatcher"
+	dbusSNINewIcon            = "org.kde.StatusNotifierItem.NewIcon"
+	dbusSNINewToolTip         = "org.kde.StatusNotifierItem.NewToolTip"
+	dbusSNINewStatus          = "org.kde.StatusNotifierItem.NewStatus"
+	statusMutex               sync.Mutex
+	currentIcon               string
+	currentStatus             = "Active"
 )
 
 // Standard SNI props
@@ -35,8 +42,8 @@ var props = map[string]dbus.Variant{
 	"Id":         dbus.MakeVariant("openlinkhub"),
 	"Title":      dbus.MakeVariant("OpenLinkHub"),
 	"Status":     dbus.MakeVariant("Active"),
-	"IconName":   dbus.MakeVariant("system-run"),
-	"ToolTip":    createTooltip(),
+	"IconName":   dbus.MakeVariant(common.DefaultIcon),
+	"ToolTip":    createTooltip("OpenLinkHub", "OpenLinkHub"),
 	"Menu":       dbus.MakeVariant(menuPath),
 	"ItemIsMenu": dbus.MakeVariant(true),
 }
@@ -57,6 +64,8 @@ func (s *Status) ContextMenu(x, y int32) *dbus.Error { return nil }
 
 // Get exported method from spec
 func (s *Status) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+	statusMutex.Lock()
+	defer statusMutex.Unlock()
 	v, ok := props[name]
 	if !ok {
 		return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("no such property %q", name))
@@ -65,7 +74,15 @@ func (s *Status) Get(iface, name string) (dbus.Variant, *dbus.Error) {
 }
 
 // GetAll exported method from spec
-func (s *Status) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) { return props, nil }
+func (s *Status) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	statusMutex.Lock()
+	defer statusMutex.Unlock()
+	res := make(map[string]dbus.Variant, len(props))
+	for k, v := range props {
+		res[k] = v
+	}
+	return res, nil
+}
 
 // Set exported method from spec
 func (s *Status) Set(iface, name string, v dbus.Variant) *dbus.Error {
@@ -78,8 +95,15 @@ func (m *MenuServer) Version() (uint32, *dbus.Error) { return 1, nil }
 // Status exported method from spec
 func (m *MenuServer) Status() (string, *dbus.Error) { return "normal", nil }
 
+var OnAboutToShow func()
+
 // AboutToShow exported method from spec
-func (m *MenuServer) AboutToShow(parentId int32) (bool, *dbus.Error) { return true, nil }
+func (m *MenuServer) AboutToShow(parentId int32) (bool, *dbus.Error) {
+	if OnAboutToShow != nil {
+		go OnAboutToShow()
+	}
+	return true, nil
+}
 
 // GetLayout exported method from spec
 func (m *MenuServer) GetLayout(parentId, recursionDepth int32, propNames []string) (uint32, MenuLayout, *dbus.Error) {
@@ -136,32 +160,66 @@ func addMenuItem(id int32, props map[string]dbus.Variant) {
 	menuRevision++
 }
 
-// SyncBatteryToMenu will sync battery data to menu
-func SyncBatteryToMenu(response *common.Response) {
-	// Remove old dynamic battery items first
+var lastState string
+
+func getStateString(response *common.Response) string {
+	bytes, _ := json.Marshal(struct {
+		Battery interface{} `json:"battery"`
+		Dpi     interface{} `json:"dpi"`
+	}{
+		Battery: response.Data.Battery,
+		Dpi:     response.Data.Dpi,
+	})
+	return string(bytes)
+}
+
+// SyncDataToMenu will sync battery and DPI data to menu
+func SyncDataToMenu(response *common.Response) {
+	currentState := getStateString(response)
+	if currentState == lastState {
+		return
+	}
+	lastState = currentState
+
+	// Remove old dynamic items first
 	clearBatteryItems()
 
-	index := int32(1000)
+	// 1. Add battery items after Item 2 (index starting at 1000)
+	batteryIndex := int32(1000)
 	for _, info := range response.Data.Battery {
 		label := fmt.Sprintf("[%d %%] %s", info.Level, info.Device)
 		icon := iconForType(info.DeviceType)
 
-		addAfterHeader(index, map[string]dbus.Variant{
+		addAfterHeader(batteryIndex, map[string]dbus.Variant{
 			"label":     dbus.MakeVariant(label),
 			"icon-name": dbus.MakeVariant(icon),
 			"type":      dbus.MakeVariant("normal"),
-		})
-		index++
+		}, 2)
+		batteryIndex++
 	}
+
+	// 2. Add DPI items after Item 4 (index starting at 2000)
+	dpiIndex := int32(2000)
+	for deviceName, dpiValue := range response.Data.Dpi {
+		label := fmt.Sprintf("[%d DPI] %s", dpiValue, deviceName)
+		icon := "input-mouse"
+
+		addAfterHeader(dpiIndex, map[string]dbus.Variant{
+			"label":     dbus.MakeVariant(label),
+			"icon-name": dbus.MakeVariant(icon),
+			"type":      dbus.MakeVariant("normal"),
+		}, 4)
+		dpiIndex++
+	}
+
 	emitMenuUpdate()
 }
 
-// addAfterHeader will add a new menu item under defined header. For now after second place (2).
-func addAfterHeader(id int32, props map[string]dbus.Variant) {
+// addAfterHeader will add a new menu item under defined header.
+func addAfterHeader(id int32, props map[string]dbus.Variant, insertAfter int32) {
 	menuMutex.Lock()
 	defer menuMutex.Unlock()
 	menuItems[id] = MenuLayout{ID: id, Props: props}
-	insertAfter := int32(2)
 	pos := 0
 	for i, v := range menuOrder {
 		if v == insertAfter {
@@ -214,6 +272,13 @@ this application cannot run reliably on Cinnamon.
 
 Please use KDE Plasma, GNOME, XFCE, or another supported desktop.`)
 	}
+
+	statusMutex.Lock()
+	if currentIcon == "" {
+		currentIcon = common.DefaultIcon
+	}
+	props["IconName"] = dbus.MakeVariant(currentIcon)
+	statusMutex.Unlock()
 
 	var err error
 	conn, err = dbus.ConnectSessionBus()
@@ -274,6 +339,19 @@ Please use KDE Plasma, GNOME, XFCE, or another supported desktop.`)
 						Args: []introspect.Arg{
 							{Name: "x", Type: "i", Direction: "in"},
 							{Name: "y", Type: "i", Direction: "in"},
+						},
+					},
+				},
+				Signals: []introspect.Signal{
+					{Name: "NewTitle"},
+					{Name: "NewIcon"},
+					{Name: "NewAttentionIcon"},
+					{Name: "NewOverlayIcon"},
+					{Name: "NewToolTip"},
+					{
+						Name: "NewStatus",
+						Args: []introspect.Arg{
+							{Name: "status", Type: "s"},
 						},
 					},
 				},
@@ -393,6 +471,16 @@ Please use KDE Plasma, GNOME, XFCE, or another supported desktop.`)
 		"type": dbus.MakeVariant("separator"),
 	})
 
+	addMenuItem(3, map[string]dbus.Variant{
+		"label":     dbus.MakeVariant("Mouse DPI"),
+		"enabled":   dbus.MakeVariant(false),
+		"type":      dbus.MakeVariant("normal"),
+		"icon-name": dbus.MakeVariant("input-mouse"),
+	})
+	addMenuItem(4, map[string]dbus.Variant{
+		"type": dbus.MakeVariant("separator"),
+	})
+
 	addMenuItem(100, map[string]dbus.Variant{
 		"type": dbus.MakeVariant("separator"),
 	})
@@ -417,15 +505,88 @@ Please use KDE Plasma, GNOME, XFCE, or another supported desktop.`)
 }
 
 // createTooltip will create standard tooltip
-func createTooltip() dbus.Variant {
+func createTooltip(title, text string) dbus.Variant {
+	if title == "" {
+		title = "OpenLinkHub"
+	}
+	if text == "" {
+		text = "OpenLinkHub"
+	}
 	tooltip := struct {
 		Title string
 		Icons []interface{}
 		Text  string
 	}{
-		Title: "OpenLinkHub",
+		Title: title,
 		Icons: []interface{}{},
-		Text:  "OpenLinkHub",
+		Text:  text,
 	}
 	return dbus.MakeVariant(tooltip)
+}
+
+// UpdateTrayStatus updates the tray icon, status, and tooltip based on battery thresholds
+func UpdateTrayStatus(response *common.Response) {
+	minLevel := 101
+	lowestDevice := ""
+	hasBattery := false
+
+	var tooltipLines []string
+
+	for _, info := range response.Data.Battery {
+		hasBattery = true
+		tooltipLines = append(tooltipLines, fmt.Sprintf("%s: %d%%", info.Device, info.Level))
+		if info.Level < minLevel {
+			minLevel = info.Level
+			lowestDevice = info.Device
+		}
+	}
+
+	targetIcon := common.DefaultIcon
+	targetStatus := "Active"
+	tooltipTitle := "OpenLinkHub"
+
+	if hasBattery {
+		if minLevel <= 15 {
+			targetIcon = "battery-empty"
+			targetStatus = "NeedsAttention"
+			tooltipTitle = fmt.Sprintf("⚠️ Critical Battery: %s (%d%%)", lowestDevice, minLevel)
+		} else if minLevel <= 35 {
+			targetIcon = "battery-low"
+			targetStatus = "Active"
+			tooltipTitle = fmt.Sprintf("⚠️ Low Battery: %s (%d%%)", lowestDevice, minLevel)
+		}
+	}
+
+	tooltipText := strings.Join(tooltipLines, "\n")
+	if tooltipText == "" {
+		tooltipText = "OpenLinkHub"
+	}
+
+	statusMutex.Lock()
+	if currentIcon == "" {
+		currentIcon = common.DefaultIcon
+	}
+	iconChanged := (targetIcon != currentIcon)
+	statusChanged := (targetStatus != currentStatus)
+
+	if iconChanged {
+		currentIcon = targetIcon
+		props["IconName"] = dbus.MakeVariant(currentIcon)
+	}
+	if statusChanged {
+		currentStatus = targetStatus
+		props["Status"] = dbus.MakeVariant(currentStatus)
+	}
+	props["ToolTip"] = createTooltip(tooltipTitle, tooltipText)
+	statusMutex.Unlock()
+
+	if conn != nil {
+		if iconChanged {
+			_ = conn.Emit(statusPath, dbusSNINewIcon)
+		}
+		if statusChanged {
+			_ = conn.Emit(statusPath, dbusSNINewStatus, currentStatus)
+		}
+		_ = conn.Emit(statusPath, dbusSNINewToolTip)
+	}
 }

@@ -10,7 +10,7 @@ import (
 
 var (
 	menuMutex sync.Mutex
-	queueTime = 60
+	queueTime = 2
 )
 
 // processMenu will process any menu adding / changes
@@ -19,13 +19,18 @@ func processMenu() {
 	defer menuMutex.Unlock()
 	response, err := common.LoadDataFromBackend()
 	if err == nil {
-		systray.SyncBatteryToMenu(response)
+		systray.UpdateTrayStatus(response)
+		systray.SyncDataToMenu(response)
 	} else {
 		fmt.Println("Failed to load data from backend. Error:", err)
 	}
 }
 
 func Init() {
+	systray.OnAboutToShow = func() {
+		processMenu()
+	}
+
 	ready := make(chan struct{})
 	go func() {
 		systray.Init(ready)

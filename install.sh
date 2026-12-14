@@ -30,7 +30,15 @@ go build -o openlinkhub_tray || { echo "Error: Failed to build the binary."; exi
 
 # Install binary to XDG-compliant user directory
 mkdir -p "$BIN_DIR"
-cp openlinkhub_tray "$BIN_DIR/" || { echo "Error: Failed to copy binary to $BIN_DIR."; exit 1; }
+install -m 755 openlinkhub_tray "$BIN_DIR/" || { echo "Error: Failed to copy binary to $BIN_DIR."; exit 1; }
+
+# Install icon to XDG icon directory
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+mkdir -p "$ICON_DIR"
+if [ -f "corsair-3.svg" ]; then
+    cp corsair-3.svg "$ICON_DIR/corsair-3.svg"
+    cp corsair-3.svg "${XDG_DATA_HOME:-$HOME/.local/share}/icons/corsair-3.svg"
+fi
 
 # Create systemd user service in XDG-compliant directory
 mkdir -p "$CONFIG_DIR/systemd/user/"

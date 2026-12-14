@@ -10,7 +10,17 @@ import (
 	"time"
 )
 
-var BackendAddr string
+var (
+	BackendAddr string
+	DefaultIcon = "corsair-3"
+	httpClient  = &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:    4,
+			IdleConnTimeout: 90 * time.Second,
+		},
+	}
+)
 
 type Response struct {
 	Code   int  `json:"code"`
@@ -22,6 +32,7 @@ type Data struct {
 	CpuTemp string                    `json:"cpu_temp"`
 	GpuTemp string                    `json:"gpu_temp"`
 	Battery map[string]BatteryDetails `json:"battery"`
+	Dpi     map[string]int            `json:"dpi"`
 }
 
 type BatteryDetails struct {
@@ -33,9 +44,8 @@ type BatteryDetails struct {
 // LoadDataFromBackend will load systray data from backend service
 func LoadDataFromBackend() (*Response, error) {
 	url := fmt.Sprintf("http://%s/api/systray", BackendAddr)
-	client := http.Client{Timeout: 5 * time.Second}
 
-	resp, err := client.Get(url)
+	resp, err := httpClient.Get(url)
 	if err != nil {
 		return nil, err
 	}
