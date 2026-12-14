@@ -102,6 +102,7 @@ func (m *MenuServer) AboutToShow(parentId int32) (bool, *dbus.Error) {
 	if OnAboutToShow != nil {
 		go OnAboutToShow()
 	}
+	go SyncThemesToMenu()
 	return true, nil
 }
 
@@ -109,6 +110,13 @@ func (m *MenuServer) AboutToShow(parentId int32) (bool, *dbus.Error) {
 func (m *MenuServer) GetLayout(parentId, recursionDepth int32, propNames []string) (uint32, MenuLayout, *dbus.Error) {
 	menuMutex.Lock()
 	defer menuMutex.Unlock()
+
+	if parentId != 0 {
+		if sub, ok := menuItems[parentId]; ok {
+			return menuRevision, sub, nil
+		}
+		return menuRevision, MenuLayout{ID: parentId, Props: map[string]dbus.Variant{}}, nil
+	}
 
 	var children []dbus.Variant
 	for _, id := range menuOrder {
@@ -120,6 +128,9 @@ func (m *MenuServer) GetLayout(parentId, recursionDepth int32, propNames []strin
 
 // Event exported method from spec
 func (m *MenuServer) Event(id int32, eventId string, data dbus.Variant, timestamp uint32) *dbus.Error {
+	if handleThemeEvent(id) {
+		return nil
+	}
 	switch id {
 	case 101: // Open Dashboard
 		url := "http://" + common.BackendAddr
@@ -480,6 +491,20 @@ Please use KDE Plasma, GNOME, XFCE, or another supported desktop.`)
 	addMenuItem(4, map[string]dbus.Variant{
 		"type": dbus.MakeVariant("separator"),
 	})
+
+	if resolveThemeBinary() != "" {
+		addMenuItem(themesSepID, map[string]dbus.Variant{
+			"type": dbus.MakeVariant("separator"),
+		})
+		addMenuItem(themesMenuID, map[string]dbus.Variant{
+			"label":            dbus.MakeVariant("Themes"),
+			"type":             dbus.MakeVariant("normal"),
+			"icon-name":        dbus.MakeVariant("preferences-desktop-color"),
+			"children-display": dbus.MakeVariant("submenu"),
+			"enabled":          dbus.MakeVariant(true),
+		})
+		go SyncThemesToMenu()
+	}
 
 	addMenuItem(100, map[string]dbus.Variant{
 		"type": dbus.MakeVariant("separator"),
